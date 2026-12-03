@@ -29,7 +29,7 @@ import (
 	"github.com/kidandcat/ccc/internal/mail"
 )
 
-const version = "1.48.0"
+const version = "1.48.1"
 
 // Type aliases for backward compatibility during migration
 type SessionInfo = config.SessionInfo
@@ -4857,6 +4857,14 @@ func forwardToServer(config *Config, cwd string, transcriptPath string, message 
 	return true
 }
 
+// noReplyNotice stands in when the Stop hook finds no assistant text for the
+// turn that just ended — which happens when a compaction swaps the transcript
+// out from under the hook. It used to read "Session ended", which was wrong
+// twice over: the session is still running, and the human was left to guess why
+// an answer never arrived.
+const noReplyNotice = "⚠️ CCC could not read the agent's reply — the transcript held no assistant text for this turn " +
+	"(this usually follows a context compaction). The agent is still running: ask again, or send /continue."
+
 func handleHook() error {
 	logHook("Stop", "hook started")
 
@@ -4884,10 +4892,12 @@ func handleHook() error {
 	time.Sleep(2 * time.Second)
 
 	// Read last message from transcript
-	lastMessage := "Session ended"
+	lastMessage := noReplyNotice
 	if hookData.TranscriptPath != "" {
 		if msg := getLastAssistantMessage(hookData.TranscriptPath); msg != "" {
 			lastMessage = msg
+		} else {
+			logHook("Stop", "no assistant text in transcript %s", hookData.TranscriptPath)
 		}
 	}
 
@@ -9120,6 +9130,48 @@ func main() {
 	}
 }
 
+// telegramServiceFields lists the keys that mark a message as a Telegram
+// *service* message — the notices the client draws itself (a topic was created,
+// someone joined, a video chat started). They never carry text, so they must not
+// be mistaken for a human message CCC failed to read.
+var telegramServiceFields = []string{
+	"forum_topic_created", "forum_topic_edited", "forum_topic_closed",
+	"forum_topic_reopened", "general_forum_topic_hidden",
+	"general_forum_topic_unhidden", "new_chat_members", "left_chat_member",
+	"new_chat_title", "new_chat_photo", "delete_chat_photo", "pinned_message",
+	"group_chat_created", "supergroup_chat_created", "channel_chat_created",
+	"message_auto_delete_timer_changed", "migrate_to_chat_id",
+	"migrate_from_chat_id", "video_chat_scheduled", "video_chat_started",
+	"video_chat_ended", "video_chat_participants_invited",
+	"write_access_allowed", "users_shared", "chat_shared", "boost_added",
+	"chat_background_set", "proximity_alert_triggered", "successful_payment",
+	"refunded_payment", "giveaway_created", "giveaway_completed",
+}
+
+// telegramServiceField names the service marker a raw update carries, or "" when
+// it carries none.
+func telegramServiceField(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(raw, &probe) != nil {
+		return ""
+	}
+	if m, ok := probe["message"]; ok {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(m, &inner) == nil {
+			probe = inner
+		}
+	}
+	for _, field := range telegramServiceFields {
+		if _, ok := probe[field]; ok {
+			return field
+		}
+	}
+	return ""
+}
+
 // logDroppedUpdate records a Telegram update CCC could not act on. It writes the
 // raw update to ~/.ccc/dropped-updates.jsonl and a one-line summary naming the
 // keys it carried, so "the message is in Telegram but never reached the agent"
@@ -9146,6 +9198,15 @@ func logDroppedUpdate(config *Config, reason string, chatID, threadID int64, raw
 			keys = strings.Join(names, ",")
 		}
 	}
+	// A service message (the grey "Topic created" / "User joined" lines Telegram
+	// renders itself) has no text by design. It is not an undelivered human
+	// message, so it is recorded but never reported — otherwise every freshly
+	// created agent topic opens with a warning about its own creation notice.
+	service := telegramServiceField(raw)
+	if service != "" {
+		reason = "telegram service message (" + service + ")"
+	}
+
 	fmt.Fprintf(os.Stderr, "[dropped] %s chat=%d thread=%d fields=[%s]\n", reason, chatID, threadID, keys)
 
 	if home, err := os.UserHomeDir(); err == nil && len(raw) > 0 {
@@ -9162,7 +9223,7 @@ func logDroppedUpdate(config *Config, reason string, chatID, threadID int64, raw
 
 	// Tell the human in the topic they sent it to, so an undeliverable message
 	// is visibly undelivered rather than apparently fine.
-	if config != nil && chatID != 0 && threadID > 0 {
+	if config != nil && chatID != 0 && threadID > 0 && service == "" {
 		sendMessage(config, chatID, threadID, fmt.Sprintf(
 			"⚠️ This message was NOT delivered to the agent — CCC could not read any text in it (fields: %s).\nSend it as plain text, or as a caption on a photo/document.", keys))
 	}
