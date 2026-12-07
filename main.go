@@ -29,7 +29,7 @@ import (
 	"github.com/kidandcat/ccc/internal/mail"
 )
 
-const version = "1.48.3"
+const version = "1.48.4"
 
 // Type aliases for backward compatibility during migration
 type SessionInfo = config.SessionInfo
@@ -4865,22 +4865,24 @@ func forwardToServer(config *Config, cwd string, transcriptPath string, message 
 const noReplyNotice = "⚠️ CCC could not read the agent's reply — the transcript held no assistant text for this turn. " +
 	"The agent is still running: ask again, or send /continue."
 
-// The Stop hook fires the moment the turn ends, but Claude Code flushes the
-// turn's final text block to the transcript a beat later — and under load (a
-// dozen agents writing at once) that beat stretches to seconds. One read then
-// finds nothing and the human gets a warning in place of the answer, so instead
-// CCC waits for the writer to catch up: first read after transcriptFirstWait,
-// then a re-read each transcriptRetryWait for as long as the file keeps
-// growing. A file that stops growing has nothing more to give, so the retries
-// cost one stat() each and the full re-parse only happens when new bytes landed.
+// The Stop hook fires the moment the turn ends, but Claude Code is still
+// writing that turn into the transcript — the closing text block lands a beat
+// later, and under load (a dozen agents writing at once) that beat stretches to
+// seconds. Reading at a fixed offset from the hook is a coin flip: too early
+// and the file holds either nothing for this turn, or worse, the agent's
+// *earlier* progress line, which CCC would then send as if it were the answer.
+//
+// So CCC waits for the writer to go quiet instead: poll the file size, and
+// parse once it has held still for transcriptQuietFor. The cap keeps a stuck or
+// busy writer from holding the hook forever.
 const (
-	transcriptFirstWait  = 2 * time.Second
-	transcriptRetryWait  = time.Second
-	transcriptRetryCount = 8
+	transcriptPollEvery = 500 * time.Millisecond
+	transcriptQuietFor  = 2 * time.Second
+	transcriptMaxWait   = 15 * time.Second
 )
 
-// waitForAssistantMessage returns the turn's last assistant text, waiting out
-// the transcript writer. Empty means the turn truly produced no text.
+// waitForAssistantMessage returns the turn's last assistant text, read once the
+// transcript writer has finished the turn. Empty means the turn produced none.
 func waitForAssistantMessage(path string) string {
 	size := func() int64 {
 		if st, err := os.Stat(path); err == nil {
@@ -4889,29 +4891,29 @@ func waitForAssistantMessage(path string) string {
 		return -1
 	}
 
-	time.Sleep(transcriptFirstWait)
+	deadline := time.Now().Add(transcriptMaxWait)
+	quietSince := time.Now()
 	lastSize := size()
-	if msg := getLastAssistantMessage(path); msg != "" {
-		return msg
-	}
 	if lastSize < 0 {
 		// No such file: nothing is being written here, so there is nothing to
 		// wait for. This is the genuine failure the notice exists for.
 		return ""
 	}
-	for attempt := 1; attempt <= transcriptRetryCount; attempt++ {
-		time.Sleep(transcriptRetryWait)
-		if s := size(); s == lastSize {
-			continue // nothing new flushed — re-parsing would read the same bytes
-		} else {
+	for {
+		time.Sleep(transcriptPollEvery)
+		if s := size(); s != lastSize {
 			lastSize = s
+			quietSince = time.Now()
 		}
-		if msg := getLastAssistantMessage(path); msg != "" {
-			logHook("Stop", "transcript text arrived %ds late", attempt)
-			return msg
+		if time.Since(quietSince) >= transcriptQuietFor {
+			break
+		}
+		if time.Now().After(deadline) {
+			logHook("Stop", "transcript still growing after %s — reading anyway", transcriptMaxWait)
+			break
 		}
 	}
-	return ""
+	return getLastAssistantMessage(path)
 }
 
 func handleHook() error {
@@ -4946,7 +4948,6 @@ func handleHook() error {
 			logHook("Stop", "no assistant text in transcript %s", hookData.TranscriptPath)
 		}
 	} else {
-		time.Sleep(transcriptFirstWait)
 		logHook("Stop", "no transcript path in hook payload")
 	}
 
@@ -5426,6 +5427,23 @@ func handlePermissionHook() error {
 // text blocks from the last assistant turn (after the last real user message).
 // Handles both nested (message.content) and flat (root-level content) JSONL formats.
 // Deduplicates streaming entries by requestId (last entry per requestId wins).
+// transcriptMessageRole says whether a transcript entry is a real message, and
+// whose. Claude Code writes far more than the conversation into the JSONL:
+// api-request-blob entries are snapshots of what went to the API and repeat,
+// verbatim and with role "assistant", text that already appears as a genuine
+// entry. Counting those sent the agent's reply to Telegram twice over. Only an
+// entry whose own type names it a message is one; the role is trusted alone
+// just for older transcripts, which carried no type at all.
+func transcriptMessageRole(entryType, role string) string {
+	switch entryType {
+	case "assistant", "user":
+		return entryType
+	case "":
+		return role
+	}
+	return ""
+}
+
 func getLastAssistantMessage(transcriptPath string) string {
 	file, err := os.Open(transcriptPath)
 	if err != nil {
@@ -5501,7 +5519,7 @@ func getLastAssistantMessage(transcriptPath string) string {
 	lastUserIdx := -1
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
-		if e.entryType != "user" && e.role != "user" {
+		if transcriptMessageRole(e.entryType, e.role) != "user" {
 			continue
 		}
 		// Check if content is a tool_result
@@ -5526,7 +5544,7 @@ func getLastAssistantMessage(transcriptPath string) string {
 
 	for i := startIdx; i < len(entries); i++ {
 		e := entries[i]
-		if e.entryType != "assistant" && e.role != "assistant" {
+		if transcriptMessageRole(e.entryType, e.role) != "assistant" {
 			continue
 		}
 
