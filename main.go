@@ -29,7 +29,7 @@ import (
 	"github.com/kidandcat/ccc/internal/mail"
 )
 
-const version = "1.48.1"
+const version = "1.48.3"
 
 // Type aliases for backward compatibility during migration
 type SessionInfo = config.SessionInfo
@@ -4857,13 +4857,62 @@ func forwardToServer(config *Config, cwd string, transcriptPath string, message 
 	return true
 }
 
-// noReplyNotice stands in when the Stop hook finds no assistant text for the
-// turn that just ended — which happens when a compaction swaps the transcript
-// out from under the hook. It used to read "Session ended", which was wrong
+// noReplyNotice is the last resort when a turn ends and CCC has nothing to
+// show for it: no text in the transcript even after waiting, and no streamed
+// text already on screen. It used to read "Session ended", which was wrong
 // twice over: the session is still running, and the human was left to guess why
 // an answer never arrived.
-const noReplyNotice = "⚠️ CCC could not read the agent's reply — the transcript held no assistant text for this turn " +
-	"(this usually follows a context compaction). The agent is still running: ask again, or send /continue."
+const noReplyNotice = "⚠️ CCC could not read the agent's reply — the transcript held no assistant text for this turn. " +
+	"The agent is still running: ask again, or send /continue."
+
+// The Stop hook fires the moment the turn ends, but Claude Code flushes the
+// turn's final text block to the transcript a beat later — and under load (a
+// dozen agents writing at once) that beat stretches to seconds. One read then
+// finds nothing and the human gets a warning in place of the answer, so instead
+// CCC waits for the writer to catch up: first read after transcriptFirstWait,
+// then a re-read each transcriptRetryWait for as long as the file keeps
+// growing. A file that stops growing has nothing more to give, so the retries
+// cost one stat() each and the full re-parse only happens when new bytes landed.
+const (
+	transcriptFirstWait  = 2 * time.Second
+	transcriptRetryWait  = time.Second
+	transcriptRetryCount = 8
+)
+
+// waitForAssistantMessage returns the turn's last assistant text, waiting out
+// the transcript writer. Empty means the turn truly produced no text.
+func waitForAssistantMessage(path string) string {
+	size := func() int64 {
+		if st, err := os.Stat(path); err == nil {
+			return st.Size()
+		}
+		return -1
+	}
+
+	time.Sleep(transcriptFirstWait)
+	lastSize := size()
+	if msg := getLastAssistantMessage(path); msg != "" {
+		return msg
+	}
+	if lastSize < 0 {
+		// No such file: nothing is being written here, so there is nothing to
+		// wait for. This is the genuine failure the notice exists for.
+		return ""
+	}
+	for attempt := 1; attempt <= transcriptRetryCount; attempt++ {
+		time.Sleep(transcriptRetryWait)
+		if s := size(); s == lastSize {
+			continue // nothing new flushed — re-parsing would read the same bytes
+		} else {
+			lastSize = s
+		}
+		if msg := getLastAssistantMessage(path); msg != "" {
+			logHook("Stop", "transcript text arrived %ds late", attempt)
+			return msg
+		}
+	}
+	return ""
+}
 
 func handleHook() error {
 	logHook("Stop", "hook started")
@@ -4887,26 +4936,38 @@ func handleHook() error {
 	logHook("Stop", "cwd=%s transcript=%s", hookData.Cwd, hookData.TranscriptPath)
 	fmt.Fprintf(os.Stderr, "hook: cwd=%s transcript=%s\n", hookData.Cwd, hookData.TranscriptPath)
 
-	// Delay to allow transcript file to be fully written
-	// (race condition: hook fires before final message is flushed to disk)
-	time.Sleep(2 * time.Second)
-
-	// Read last message from transcript
-	lastMessage := noReplyNotice
+	// Read the turn's reply, waiting for the transcript writer to flush it.
+	// Empty here means CCC has no text of its own to send; whether that is
+	// worth telling the human depends on what is already on their screen, so
+	// the decision is left to each send path below.
+	lastMessage := ""
 	if hookData.TranscriptPath != "" {
-		if msg := getLastAssistantMessage(hookData.TranscriptPath); msg != "" {
-			lastMessage = msg
-		} else {
+		if lastMessage = waitForAssistantMessage(hookData.TranscriptPath); lastMessage == "" {
 			logHook("Stop", "no assistant text in transcript %s", hookData.TranscriptPath)
 		}
+	} else {
+		time.Sleep(transcriptFirstWait)
+		logHook("Stop", "no transcript path in hook payload")
 	}
 
 	// Truncate message for log (first 100 chars)
 	logMsg := lastMessage
-	if len(logMsg) > 100 {
+	if logMsg == "" {
+		logMsg = "(none)"
+	} else if len(logMsg) > 100 {
 		logMsg = logMsg[:100] + "..."
 	}
 	logHook("Stop", "message=%s", logMsg)
+
+	// What to send where CCC must send *something*: a message of its own, or,
+	// failing that, a word to the human that the turn produced none. The live
+	// stream paths below deliberately keep lastMessage as it is: an empty text
+	// there means "keep what is already streamed on screen", and replacing a
+	// visible answer with this notice is the one outcome worse than silence.
+	outgoing := lastMessage
+	if outgoing == "" {
+		outgoing = noReplyNotice
+	}
 
 	// Stop the live typing indicator — the turn ended. Works for local and
 	// remote agents (relayed to the server in client mode, which resolves the
@@ -4925,7 +4986,7 @@ func handleHook() error {
 	}
 
 	// In client mode, forward to server
-	if forwardToServer(config, hookData.Cwd, hookData.TranscriptPath, lastMessage) {
+	if forwardToServer(config, hookData.Cwd, hookData.TranscriptPath, outgoing) {
 		logHook("Stop", "forwarded to server %s", config.Server)
 		return nil
 	}
@@ -4971,24 +5032,38 @@ func handleHook() error {
 
 	// (typing already stopped above via the host-agnostic signal)
 
-	// Store Claude's response in history
-	appendHistory(topicID, HistoryMessage{
-		ID:        nextMessageID(),
-		Timestamp: time.Now().Unix(),
-		From:      "claude",
-		Text:      lastMessage,
-	})
+	recordHistory := func(text string) {
+		if text == "" {
+			return
+		}
+		appendHistory(topicID, HistoryMessage{
+			ID:        nextMessageID(),
+			Timestamp: time.Now().Unix(),
+			From:      "claude",
+			Text:      text,
+		})
+	}
 
-	final := fmt.Sprintf("✅ %s\n\n%s", sessionName, lastMessage)
+	final := fmt.Sprintf("✅ %s\n\n%s", sessionName, outgoing)
 
 	// In live mode, an active stream message is already showing this response —
 	// finalize it (one edit) instead of posting a duplicate. If there is no
-	// stream (e.g. no deltas arrived), fall through and send normally.
+	// stream (e.g. no deltas arrived), fall through and send normally. With no
+	// text of our own, the stream is finalized empty: it keeps the answer the
+	// human already watched arrive instead of overwriting it with a notice.
 	if isSessionLive(config, config.Sessions[sessionName]) {
-		if resp, err := callSocket(config, APIRequest{Cmd: "stream", Session: sessionName, StreamAction: "final", Text: final}); err == nil && resp != nil && resp.OK && resp.Response != "nostream" {
+		streamText := final
+		if lastMessage == "" {
+			streamText = ""
+		}
+		if resp, err := callSocket(config, APIRequest{Cmd: "stream", Session: sessionName, StreamAction: "final", Text: streamText}); err == nil && resp != nil && resp.OK && resp.Response != "nostream" {
+			recordHistory(lastMessage)
 			return nil
 		}
 	}
+
+	// Store Claude's response in history
+	recordHistory(outgoing)
 
 	// The agent's answer is the one message whose structure carries meaning —
 	// tables, code and headings. Everything else CCC sends is a short notice.
